@@ -13,117 +13,187 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
   },
 });
 
-export interface CreatedClip {
-  code: string;
-  title: string;
-  language: string;
-  burn_after_read: boolean;
-  expires_at: string;
-  created_at: string;
-  delete_token: string;
+const VAULT_ENDPOINT = `${SUPABASE_URL}/functions/v1/vault`;
+const STORAGE_KEY = 'clipdrop.vault_token.v1';
+
+export interface VaultStatus {
+  initialized: boolean;
+  locked_until: string | null;
+  failed_attempts: number;
 }
 
-export interface RetrievedClip {
-  code: string;
+export interface VaultItem {
+  id: string;
+  kind: 'text' | 'file';
   title: string;
   language: string;
   content: string;
-  burn_after_read: boolean;
-  views: number;
-  expires_at: string;
+  file_path: string | null;
+  file_name: string | null;
+  mime_type: string | null;
+  file_size: number | null;
+  expires_at: string | null;
   created_at: string;
+  preview_url?: string | null;
 }
 
-/**
- * Extracts a normalized 4-16 character clip code from either a raw code or a shared URL.
- */
-export function parseClipCode(input: string): string {
-  const trimmed = input.trim();
-  if (!trimmed) return '';
+export class UnauthorizedError extends Error {
+  constructor(message = 'Session expired or invalid.') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
 
-  try {
-    if (trimmed.includes('://') || trimmed.includes('?c=') || trimmed.includes('#')) {
-      const normalizedUrl = trimmed.includes('://') ? trimmed : `https://example.com/${trimmed}`;
-      const url = new URL(normalizedUrl);
-      const queryCode = url.searchParams.get('c') || url.searchParams.get('code');
-      if (queryCode) {
-        return queryCode.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-      }
-      if (url.hash) {
-        return url.hash.replace(/^#\/?/, '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-      }
+export function getSavedToken(): string | null {
+  return localStorage.getItem(STORAGE_KEY) || sessionStorage.getItem(STORAGE_KEY);
+}
+
+export function saveToken(token: string, remember: boolean): void {
+  localStorage.removeItem(STORAGE_KEY);
+  sessionStorage.removeItem(STORAGE_KEY);
+  if (remember) {
+    localStorage.setItem(STORAGE_KEY, token);
+  } else {
+    sessionStorage.setItem(STORAGE_KEY, token);
+  }
+}
+
+export function clearSavedToken(): void {
+  localStorage.removeItem(STORAGE_KEY);
+  sessionStorage.removeItem(STORAGE_KEY);
+}
+
+export function isRememberedDevice(): boolean {
+  return Boolean(localStorage.getItem(STORAGE_KEY));
+}
+
+async function callVault<T>(
+  body: Record<string, unknown>,
+  token?: string | null
+): Promise<T> {
+  const headers: Record<string, string> = {
+    apikey: SUPABASE_KEY,
+    'Content-Type': 'application/json',
+  };
+
+  if (token) {
+    headers['x-vault-token'] = token;
+  }
+
+  const res = await fetch(VAULT_ENDPOINT, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+
+  if (!res.ok) {
+    const msg =
+      typeof payload.error === 'string' ? payload.error : `Request failed (${res.status})`;
+    if (res.status === 401 && token) {
+      throw new UnauthorizedError(msg);
     }
-  } catch {
-    // Fall back to direct character normalization
+    throw new Error(msg);
   }
 
-  return trimmed.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  return payload as T;
 }
 
-/**
- * Builds a clean shareable link preserving the current base path (works on GitHub Pages subpaths).
- */
-export function getShareUrl(code: string): string {
-  const url = new URL(window.location.href);
-  url.search = `?c=${encodeURIComponent(code)}`;
-  url.hash = '';
-  return url.toString();
+export async function getVaultStatus(): Promise<VaultStatus> {
+  return callVault<VaultStatus>({ action: 'status' });
 }
 
-export async function createClip(params: {
-  content: string;
-  language: string;
-  title: string;
-  ttlMinutes: number;
-  burnAfterRead: boolean;
-}): Promise<CreatedClip> {
-  const { data, error } = await supabase.rpc('create_clip', {
-    p_content: params.content,
-    p_language: params.language,
-    p_title: params.title,
-    p_ttl_minutes: params.ttlMinutes,
-    p_burn_after_read: params.burnAfterRead,
-  });
-
-  if (error) {
-    throw new Error(error.message || 'Failed to save clip');
-  }
-
-  const row = Array.isArray(data) ? data[0] : data;
-  if (!row || !row.code) {
-    throw new Error('Unexpected response from server while creating clip');
-  }
-
-  return row as CreatedClip;
+export async function setupVaultPin(pin: string): Promise<{ token: string }> {
+  return callVault<{ token: string }>({ action: 'setup_pin', pin });
 }
 
-export async function getClip(rawCode: string): Promise<RetrievedClip | null> {
-  const code = parseClipCode(rawCode);
-  if (code.length < 4) {
-    return null;
-  }
-
-  const { data, error } = await supabase.rpc('get_clip', {
-    p_code: code,
-  });
-
-  if (error) {
-    throw new Error(error.message || 'Failed to retrieve clip');
-  }
-
-  const row = Array.isArray(data) ? data[0] : data;
-  return (row as RetrievedClip | undefined) ?? null;
+export async function unlockVault(pin: string): Promise<{ ok: boolean; token: string }> {
+  return callVault<{ ok: boolean; token: string }>({ action: 'unlock', pin });
 }
 
-export async function deleteClip(code: string, deleteToken: string): Promise<boolean> {
-  const { data, error } = await supabase.rpc('delete_clip', {
-    p_code: code,
-    p_delete_token: deleteToken,
-  });
+export async function changeVaultPin(
+  token: string,
+  currentPin: string,
+  newPin: string
+): Promise<{ ok: boolean; token: string }> {
+  return callVault<{ ok: boolean; token: string }>(
+    { action: 'change_pin', currentPin, newPin },
+    token
+  );
+}
 
-  if (error) {
-    throw new Error(error.message || 'Failed to delete clip');
+export async function listVaultItems(token: string): Promise<VaultItem[]> {
+  const data = await callVault<{ items: VaultItem[] }>({ action: 'list' }, token);
+  return data.items ?? [];
+}
+
+export async function saveTextItem(
+  token: string,
+  params: { title: string; language: string; content: string; ttlMinutes: number }
+): Promise<VaultItem> {
+  const data = await callVault<{ item: VaultItem }>(
+    { action: 'save_text', ...params },
+    token
+  );
+  return data.item;
+}
+
+export async function uploadFileItem(
+  token: string,
+  file: File,
+  ttlMinutes: number
+): Promise<VaultItem> {
+  const prep = await callVault<{ path: string; signedUrl: string; token: string }>(
+    {
+      action: 'prepare_upload',
+      fileName: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      fileSize: file.size,
+    },
+    token
+  );
+
+  const { error: uploadErr } = await supabase.storage
+    .from('clipdrop-files')
+    .uploadToSignedUrl(prep.path, prep.token, file, {
+      contentType: file.type || 'application/octet-stream',
+    });
+
+  if (uploadErr) {
+    throw new Error(uploadErr.message || `Failed to upload ${file.name}`);
   }
 
-  return Boolean(data);
+  const finalized = await callVault<{ item: VaultItem }>(
+    {
+      action: 'finalize_upload',
+      filePath: prep.path,
+      fileName: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      fileSize: file.size,
+      title: file.name,
+      ttlMinutes,
+    },
+    token
+  );
+
+  return finalized.item;
+}
+
+export async function getDownloadUrl(
+  token: string,
+  id: string
+): Promise<{ url: string; fileName: string | null }> {
+  return callVault<{ url: string; fileName: string | null }>(
+    { action: 'download_url', id },
+    token
+  );
+}
+
+export async function deleteVaultItem(token: string, id: string): Promise<void> {
+  await callVault<{ deleted: boolean }>({ action: 'delete', id }, token);
+}
+
+export async function clearAllVaultItems(token: string): Promise<void> {
+  await callVault<{ cleared: boolean }>({ action: 'clear_all' }, token);
 }
